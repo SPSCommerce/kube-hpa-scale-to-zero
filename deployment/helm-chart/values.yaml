@@ -41,7 +41,7 @@ prometheus:
             summary: scale-to-zero panicked
             description: panic occurred
           expression: |-
-            delta(scale_to_zero_panics{service="kube-hpa-scale-to-zero"}[2m])>0
+            increase(scale_to_zero_panics{service="kube-hpa-scale-to-zero"}[2m]) > 0
     - name: ScaleToZeroMetricError
       alerts:
         - name: ScaleToZeroMetricError
@@ -52,7 +52,7 @@ prometheus:
             summary: scale-to-zero unable to determine if scaling is required
             description: Unable to process one of HPA metrics        
           expression: |- 
-            delta(scale_to_zero_errors{service="kube-hpa-scale-to-zero", type!="scaling"}[2m])>0"
+            increase(scale_to_zero_errors{service="kube-hpa-scale-to-zero", type!="scaling"}[2m]) > 0
     - name: ScaleToZeroScalingError
       alerts:
         - name: ScaleToZeroScalingError
@@ -63,5 +63,5 @@ prometheus:
             summary: scale-to-zero unable to scale 
             description: HPA target should be scaled, but error occurred         
           expression: |- 
-            delta(scale_to_zero_errors{service="kube-hpa-scale-to-zero", type="scaling"}[2m])>0"      
+            increase(scale_to_zero_errors{service="kube-hpa-scale-to-zero", type="scaling"}[2m]) > 0
 
