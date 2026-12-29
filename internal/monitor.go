@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	metrics "github.com/SPSCommerce/kube-hpa-scale-to-zero/internal/metrics"
@@ -23,6 +24,13 @@ import (
 	"k8s.io/metrics/pkg/client/custom_metrics"
 	"k8s.io/metrics/pkg/client/external_metrics"
 )
+
+var workerRunning atomic.Bool
+
+// WorkerRunning reports whether the HPA processing loop is alive.
+func WorkerRunning() bool {
+	return workerRunning.Load()
+}
 
 type hpaScopedContext struct {
 	context.Context
@@ -128,6 +136,12 @@ func requestMetricValuesFromSpec(ctx hpaScopedContext) (*[]bool, error) {
 
 		go func(metric *autoscaling.MetricSpec, wg *sync.WaitGroup) {
 			defer wg.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					metrics.Panics.Inc()
+					ctx.logger.Error(fmt.Errorf("%v", recovered), "panic while reading metric", "stack", string(debug.Stack()))
+				}
+			}()
 
 			if metric.Type == "Object" {
 				isZero, err := requestIfObjectMetricValueIsZero(ctx, metric)
@@ -370,35 +384,44 @@ func actualizeHpaState(ctx context.Context,
 	externalMetricsClient external_metrics.ExternalMetricsClient,
 	channel <-chan *autoscaling.HorizontalPodAutoscaler) {
 
+	workerRunning.Store(true)
+	defer workerRunning.Store(false)
+
+	for hpa := range channel {
+		processHpa(ctx, logger, kubeClient, customMetricsClient, externalMetricsClient, hpa)
+	}
+}
+
+func processHpa(ctx context.Context,
+	logger *logr.Logger,
+	kubeClient kubernetes.Interface,
+	customMetricsClient custom_metrics.CustomMetricsClient,
+	externalMetricsClient external_metrics.ExternalMetricsClient,
+	hpa *autoscaling.HorizontalPodAutoscaler) {
+
 	defer func() {
-		err := recover()
-		if err != nil {
+		if recovered := recover(); recovered != nil {
 			metrics.Panics.Inc()
-			logger.Error(err.(error), "PANIC occured at %s", debug.Stack())
+			logger.Error(fmt.Errorf("%v", recovered), "panic while processing HPA", "stack", string(debug.Stack()))
 		}
 	}()
 
-	for hpa := range channel {
-
-		hpaLogger := logger.WithValues("uid", hpa.UID, "namespace", hpa.Namespace, "name", hpa.Name)
-
-		ctx := hpaScopedContext{
-			Context:               ctx,
-			hpa:                   hpa,
-			logger:                &hpaLogger,
-			kubeClient:            kubeClient,
-			customMetricsClient:   customMetricsClient,
-			externalMetricsClient: externalMetricsClient,
-		}
-		err := actualizeHpaTargetState(ctx)
-
-		if err != nil {
-			// it will take some time for k8s to actualize HPA state, so we should not track these errors as real errors
-			if hpa.ObjectMeta.CreationTimestamp.Time.Add(3 * time.Minute).After(time.Now()) {
-				ctx.logger.Info(fmt.Sprintf("Not able to process newly-created HPA: %s", err))
-			} else {
-				ctx.logger.Error(err, "not able to process HPA")
-			}
+	hpaLogger := logger.WithValues("uid", hpa.UID, "namespace", hpa.Namespace, "name", hpa.Name)
+	scoped := hpaScopedContext{
+		Context:               ctx,
+		hpa:                   hpa,
+		logger:                &hpaLogger,
+		kubeClient:            kubeClient,
+		customMetricsClient:   customMetricsClient,
+		externalMetricsClient: externalMetricsClient,
+	}
+	err := actualizeHpaTargetState(scoped)
+	if err != nil {
+		// It will take some time for k8s to actualize HPA state.
+		if hpa.ObjectMeta.CreationTimestamp.Time.Add(3 * time.Minute).After(time.Now()) {
+			scoped.logger.Info(fmt.Sprintf("Not able to process newly-created HPA: %s", err))
+		} else {
+			scoped.logger.Error(err, "not able to process HPA")
 		}
 	}
 }
@@ -418,7 +441,7 @@ func SetupHpaInformer(ctx context.Context,
 
 	hpaInformer := factory.Autoscaling().V2().HorizontalPodAutoscalers().Informer()
 
-	hpaQueue := make(chan *autoscaling.HorizontalPodAutoscaler)
+	hpaQueue := make(chan *autoscaling.HorizontalPodAutoscaler, 100)
 	go actualizeHpaState(ctx, logger, kubeClient, customMetricsClient, externalMetricsClient, hpaQueue)
 
 	go factory.Start(ctx.Done())

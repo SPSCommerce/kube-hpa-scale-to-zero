@@ -688,3 +688,43 @@ func TestScalingDownWithBehaviourNotAllowed(t *testing.T) {
 	}
 
 }
+
+func TestWorkerContinuesAfterPanic(t *testing.T) {
+	replicas := int32(1)
+	hpa := createTestHPA(&replicas, 10, 0, nil, nil)
+	client := fake.NewClientset(CreateTestDeploy(&replicas))
+	logger := logr.Discard()
+	queue := make(chan *autoscalingv2.HorizontalPodAutoscaler, 2)
+	queue <- nil // A malformed event must not terminate processing of subsequent HPAs.
+	queue <- hpa
+	close(queue)
+
+	actualizeHpaState(context.Background(), &logger, client,
+		&fakecustommetrics.FakeCustomMetricsClient{},
+		&fakeexternalmetrics.FakeExternalMetricsClient{}, queue)
+
+	deployment, err := client.AppsV1().Deployments("default").Get(context.Background(), "test-deployment", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *deployment.Spec.Replicas != 0 {
+		t.Fatalf("worker stopped after panic: replicas = %d", *deployment.Spec.Replicas)
+	}
+	if WorkerRunning() {
+		t.Fatal("worker still reports running after queue closed")
+	}
+}
+
+func TestMetricPanicIsReportedAsMissingMetric(t *testing.T) {
+	hpa := createTestHPA(nil, 10, 0, nil, nil)
+	hpa.Spec.Metrics[0].External = nil
+	logger := logr.Discard()
+	ctx := hpaScopedContext{
+		Context: context.Background(), hpa: hpa, logger: &logger,
+		customMetricsClient: &fakecustommetrics.FakeCustomMetricsClient{},
+		externalMetricsClient: &fakeexternalmetrics.FakeExternalMetricsClient{},
+	}
+	if _, err := requestMetricValuesFromSpec(ctx); err == nil {
+		t.Fatal("expected a missing metric error after metric goroutine panic")
+	}
+}

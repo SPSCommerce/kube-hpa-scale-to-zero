@@ -48,6 +48,10 @@ func loadConfiguration() *RunConfiguration {
 }
 
 func UpEndpointHandler(w http.ResponseWriter, r *http.Request) {
+	if !internal.WorkerRunning() {
+		http.Error(w, "HPA worker is not running", http.StatusServiceUnavailable)
+		return
+	}
 	_, err := w.Write([]byte("happy"))
 	if err != nil {
 		ctrl.Log.Error(err, "unable to handle request to up endpoint")
